@@ -140,6 +140,20 @@ impl SharedFilePicker {
         Ok(self.0.picker.write())
     }
 
+    pub(crate) fn try_read(&self) -> Option<parking_lot::RwLockReadGuard<'_, Option<FilePicker>>> {
+        self.0.picker.try_read()
+    }
+
+    pub(crate) fn try_write(
+        &self,
+    ) -> Option<parking_lot::RwLockWriteGuard<'_, Option<FilePicker>>> {
+        self.0.picker.try_write()
+    }
+
+    pub(crate) fn identity(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+
     /// Signal the background scan to cancel. Non-blocking: post-scan
     /// threads check this flag and bail out at their next cancellation point.
     pub fn cancel(&self) {
@@ -288,7 +302,12 @@ impl SharedFilePicker {
             })
             .unwrap_or((0, false));
 
-        if self.0.rescan_throttle.admit(live_files, has_git) {
+        let scale = crate::governor::rescan_interval_scale();
+        if self
+            .0
+            .rescan_throttle
+            .admit_scaled(live_files, has_git, scale)
+        {
             return true;
         }
 

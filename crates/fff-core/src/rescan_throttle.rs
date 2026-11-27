@@ -24,15 +24,29 @@ impl Default for RescanThrottle {
 }
 
 impl RescanThrottle {
-    /// Returns `true` if a rescan may start now and records it as the last scan
+    #[cfg(test)]
     pub(crate) fn admit(&self, live_files: usize, has_git_repo: bool) -> bool {
+        self.admit_scaled(live_files, has_git_repo, 1.0)
+    }
+
+    pub(crate) fn admit_scaled(
+        &self,
+        live_files: usize,
+        has_git_repo: bool,
+        interval_scale: f64,
+    ) -> bool {
         let min_interval = if !has_git_repo && live_files >= LARGE_INDEX_FILE_COUNT {
             RESCAN_MIN_INTERVAL_LARGE_INDEX
         } else {
             RESCAN_MIN_INTERVAL
         };
 
-        let min_ms = min_interval.as_millis() as u64;
+        let scale = if interval_scale.is_finite() {
+            interval_scale.clamp(1.0, 4.0)
+        } else {
+            1.0
+        };
+        let min_ms = ((min_interval.as_millis() as f64) * scale).round() as u64;
         let now = self.elapsed_ms();
 
         loop {
@@ -120,5 +134,13 @@ mod tests {
         let throttle = RescanThrottle::default();
         throttle.note_explicit_scan();
         assert!(!throttle.admit(100, false));
+    }
+
+    #[test]
+    fn pressure_scale_stretches_cooldown() {
+        let base_ms = RESCAN_MIN_INTERVAL.as_millis() as u64;
+        let throttle = throttle_at(base_ms + 1_000);
+        assert!(!throttle.admit_scaled(100, false, 2.0));
+        assert!(throttle.admit_scaled(100, false, 1.0));
     }
 }

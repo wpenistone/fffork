@@ -17,6 +17,8 @@ module_inception = "allow"
 [workspace.dependencies]
 fff-grep = { version = "0.11.0", path = "crates/fff-grep" }
 fff-query-parser = { version = "0.11.0", path = "crates/fff-query-parser", default-features = false }
+trg = { git = "https://github.com/wpenistone/trg.git", rev = "aeeefe0ce431ea99cfe610eee8fbc803a7d93993" }
+trg-host = { git = "https://github.com/wpenistone/trg.git", rev = "aeeefe0ce431ea99cfe610eee8fbc803a7d93993" }
 
 # Shared dependencies
 ahash = "0.8"

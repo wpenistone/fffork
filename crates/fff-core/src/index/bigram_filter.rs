@@ -1257,61 +1257,77 @@ pub(crate) fn build_bigram_index(
     // pass runs detached on the background pool without holding the picker
     // read lock, so a watcher event mutating a `FileItem` would race any
     // borrow we took from a cached `Mmap`.
-    crate::parallelism::BACKGROUND_THREAD_POOL.install(|| {
-        files
-            .par_chunks(BIGRAM_CHUNK_FILES)
-            .enumerate()
-            .for_each(|(chunk_idx, chunk)| {
-                // Queries win over indexing: pause while one runs.
-                while crate::parallelism::query_active() {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-                let base_idx = chunk_idx * BIGRAM_CHUNK_FILES;
-                for (offset, file) in chunk.iter().enumerate() {
-                    let file_idx = base_idx + offset;
+    crate::governor::run_bigram(files.len(), |ctx| {
+        let pool_max = crate::parallelism::BACKGROUND_THREAD_POOL
+            .current_num_threads()
+            .max(1);
+        let gate = trg_host::ConcurrencyGate::new(ctx.threads.clamp(1, pool_max));
+        let active_qos = std::sync::atomic::AtomicU8::new(qos_code(ctx.qos));
+        let token = crate::governor::yield_token();
 
-                    if file.is_binary() || file.size() == 0 {
-                        continue;
+        crate::parallelism::BACKGROUND_THREAD_POOL.install(|| {
+            files
+                .par_chunks(BIGRAM_CHUNK_FILES)
+                .enumerate()
+                .for_each(|(chunk_idx, chunk)| {
+                    if chunk_idx > 0 && (chunk_idx & 7) == 0 {
+                        let (threads, qos) = crate::governor::refresh_bigram_controls(pool_max);
+                        gate.set_limit(threads);
+                        active_qos.store(qos_code(qos), std::sync::atomic::Ordering::Relaxed);
                     }
+                    let qos = decode_qos(active_qos.load(std::sync::atomic::Ordering::Relaxed));
+                    let _qos = trg_host::QosGuard::enter(qos);
+                    while token.should_yield() {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    let _permit = gate.acquire();
+                    let base_idx = chunk_idx * BIGRAM_CHUNK_FILES;
+                    for (offset, file) in chunk.iter().enumerate() {
+                        let file_idx = base_idx + offset;
 
-                    READ_BUF.with(|read_cell| {
-                        let mut buf = read_cell.borrow_mut();
-                        let want = (file.size() as usize).min(MAX_INDEXABLE_FILE_SIZE);
-                        if buf.len() < want {
-                            buf.resize(want, 0);
+                        if file.is_binary() || file.size() == 0 {
+                            continue;
                         }
-                        let mut path_buf = [0u8; crate::simd_path::PATH_BUF_SIZE];
 
-                        if let Some(content) = read_bigram_chunk(
-                            file,
-                            base_fd,
-                            base_path,
-                            arena,
-                            &mut buf[..want],
-                            &mut path_buf,
-                        ) {
-                            // we have to manually ensure that every byte is a valid text byte to
-                            // perform this we have to scan every file, first 512 bytes is not enough
-                            // so basically we rely on the fact that first 2MB will always contain
-                            // an invalid text sequence if this is not a binary file.
-                            //
-                            // Need to find a better way to do this.
-                            file.set_binary(crate::types::detect_binary_content(content));
-
-                            if let Some(store) = content_masks
-                                && file.size() > 0
-                                && content.len() as u64 == file.size()
-                            {
-                                let mut mask = crate::types::ContentMask::default();
-                                mask.accumulate(content);
-                                store.set(file_idx, mask);
+                        READ_BUF.with(|read_cell| {
+                            let mut buf = read_cell.borrow_mut();
+                            let want = (file.size() as usize).min(MAX_INDEXABLE_FILE_SIZE);
+                            if buf.len() < want {
+                                buf.resize(want, 0);
                             }
+                            let mut path_buf = [0u8; crate::simd_path::PATH_BUF_SIZE];
 
-                            builder.add_file_content(&skip_builder, file_idx, content);
-                        }
-                    });
-                }
-            });
+                            if let Some(content) = read_bigram_chunk(
+                                file,
+                                base_fd,
+                                base_path,
+                                arena,
+                                &mut buf[..want],
+                                &mut path_buf,
+                            ) {
+                                // we have to manually ensure that every byte is a valid text byte to
+                                // perform this we have to scan every file, first 512 bytes is not enough
+                                // so basically we rely on the fact that first 2MB will always contain
+                                // an invalid text sequence if this is not a binary file.
+                                //
+                                // Need to find a better way to do this.
+                                file.set_binary(crate::types::detect_binary_content(content));
+
+                                if let Some(store) = content_masks
+                                    && file.size() > 0
+                                    && content.len() as u64 == file.size()
+                                {
+                                    let mut mask = crate::types::ContentMask::default();
+                                    mask.accumulate(content);
+                                    store.set(file_idx, mask);
+                                }
+
+                                builder.add_file_content(&skip_builder, file_idx, content);
+                            }
+                        });
+                    }
+                });
+        });
     });
 
     #[cfg(unix)]
@@ -1339,39 +1355,60 @@ pub(crate) fn sniff_binary_for_non_indexable(
     cancelled: &std::sync::atomic::AtomicBool,
     content_masks: Option<&crate::file_picker::ContentMaskStore>,
 ) {
-    // Non-indexable files are few in a typical repo, so a serial pass with a
-    // single reused chunk buffer beats spinning up the thread pool.
-    let mut path_buf = [0u8; crate::simd_path::PATH_BUF_SIZE];
-    let mut chunk = vec![0u8; crate::types::BINARY_CLASSIFICATION_CHUNK_SIZE];
-    use std::sync::atomic::Ordering;
+    crate::governor::run_sniff(files.len(), |_| {
+        // Non-indexable files are few in a typical repo, so a serial pass with a
+        // single reused chunk buffer beats spinning up the thread pool.
+        let mut path_buf = [0u8; crate::simd_path::PATH_BUF_SIZE];
+        let mut chunk = vec![0u8; crate::types::BINARY_CLASSIFICATION_CHUNK_SIZE];
+        let token = crate::governor::yield_token();
+        use std::sync::atomic::Ordering;
 
-    for (i, file) in files.iter().enumerate() {
-        // check every 256 files to avoid useless work
-        if (i & 0xFF) == 0 {
-            while crate::parallelism::query_active() {
-                std::thread::sleep(std::time::Duration::from_millis(1));
+        for (i, file) in files.iter().enumerate() {
+            // check every 256 files to avoid useless work
+            if (i & 0xFF) == 0 {
+                while token.should_yield() {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                if cancelled.load(Ordering::Acquire) {
+                    return;
+                }
             }
-            if cancelled.load(Ordering::Acquire) {
-                return;
+
+            // Extension-classified binaries are already settled — do not reopen them.
+            if file.is_binary() {
+                continue;
+            }
+            // check only the files that we are able to grep
+            if file.size() == 0 || file.size() > constants::MAX_FFFILE_SIZE {
+                continue;
+            }
+
+            let abs = file.write_absolute_path(arena, base_path, &mut path_buf);
+            let mask = file.detect_binary_per_byte(abs, &mut chunk);
+            // Fully-read files earn a mask so grep skips reopening them;
+            // prefix-capped reads record empty (unknown) instead.
+            if let Some(store) = content_masks {
+                store.set(i, mask);
             }
         }
+    });
+}
 
-        // Extension-classified binaries are already settled — do not reopen them.
-        if file.is_binary() {
-            continue;
-        }
-        // check only the files that we are able to grep
-        if file.size() == 0 || file.size() > constants::MAX_FFFILE_SIZE {
-            continue;
-        }
+const fn qos_code(qos: trg_host::PriorityClass) -> u8 {
+    match qos {
+        trg_host::PriorityClass::Interactive => 0,
+        trg_host::PriorityClass::Normal => 1,
+        trg_host::PriorityClass::Efficient => 2,
+        trg_host::PriorityClass::Idle => 3,
+    }
+}
 
-        let abs = file.write_absolute_path(arena, base_path, &mut path_buf);
-        let mask = file.detect_binary_per_byte(abs, &mut chunk);
-        // Fully-read files earn a mask so grep skips reopening them;
-        // prefix-capped reads record empty (unknown) instead.
-        if let Some(store) = content_masks {
-            store.set(i, mask);
-        }
+const fn decode_qos(code: u8) -> trg_host::PriorityClass {
+    match code {
+        0 => trg_host::PriorityClass::Interactive,
+        1 => trg_host::PriorityClass::Normal,
+        3 => trg_host::PriorityClass::Idle,
+        _ => trg_host::PriorityClass::Efficient,
     }
 }
 

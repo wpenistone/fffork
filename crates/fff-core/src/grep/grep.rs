@@ -733,9 +733,9 @@ where
     let mut aborted = false;
 
     // Small chunks exit early on page fill, large chunks scan sparse
-    // corpora in few barriers. Sized off the search pool, not the ambient
-    // one (which collapses under nested installs).
-    let threads = search_pool_threads();
+    // corpora in few barriers. Sized off the governed search pool width.
+    let pool_threads = search_pool_threads();
+    let threads = crate::governor::active_grep_threads(pool_threads);
     let (base_chunk, max_chunk) =
         chunk_plan(files_to_search.len(), ctx.total_files, page_limit, threads);
     let mut chunk_size = base_chunk;
@@ -754,9 +754,15 @@ where
         // the Vec<AtomicU32> + CAS traffic costs more than it saves.
         let use_gate = gate_enabled && page_limit != 0 && chunk.len() >= threads.saturating_mul(2);
         let gate = use_gate.then(|| PageFillGate::new(chunk.len(), all_matches.len(), page_limit));
+        let min_len = if threads < pool_threads {
+            chunk.len().div_ceil(threads).max(1)
+        } else {
+            1
+        };
 
         let chunk_results: Vec<(usize, &'a FileItem, Vec<GrepMatch>, u64, u64)> = chunk
             .par_iter()
+            .with_min_len(min_len)
             .enumerate()
             .map_init(
                 // 8K covers most source files without realloc; the shrink

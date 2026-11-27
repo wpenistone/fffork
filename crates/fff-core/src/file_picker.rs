@@ -30,18 +30,16 @@
 
 use crate::FFFStringStorage;
 use crate::constants::{MAX_OVERFLOW_FILES, PATH_BUF_SIZE};
-use crate::error::Error;
 use crate::dbs::frecency::ModificationBasis;
+use crate::error::Error;
 use crate::frecency::{FrecencyReader, FrecencyTracker};
-use crate::git::{is_modified_status, GitDiscovery, GitStatusCache};
+use crate::git::{GitDiscovery, GitStatusCache, is_modified_status};
 use crate::git_recency::{self, GitRecencyConfig};
 use crate::grep::{GrepResult, GrepSearchOptions, grep_search, multi_grep_search};
 use crate::index::{BigramFilter, BigramOverlay};
 use crate::query_tracker::QueryTracker;
 use crate::scan::{ScanConfig, ScanJob, ScanSignals};
-use crate::score::{
-    fuzzy_match_and_score_files_presence, fuzzy_match_byte_offsets_for_page,
-};
+use crate::score::{fuzzy_match_and_score_files_presence, fuzzy_match_byte_offsets_for_page};
 use crate::shared::{SharedFilePicker, SharedFrecency};
 use crate::simd_path::ArenaPtr;
 use crate::stable_vec::StableVec;
@@ -941,8 +939,7 @@ impl FilePicker {
             if !page.matches(key) {
                 return None;
             }
-            if page.indices.len() != page.scores.len() || page.indices.len() != page.offsets.len()
-            {
+            if page.indices.len() != page.scores.len() || page.indices.len() != page.offsets.len() {
                 return None;
             }
             (
@@ -966,7 +963,9 @@ impl FilePicker {
     fn snapshot_paths(&self, items: &[&FileItem]) -> crate::types::PathSnapshot {
         let mut bytes = take_path_bytes();
         // One reserve from the path cap when the reused byte buffer is shorter.
-        let want = items.len().saturating_mul(self.max_path_len().clamp(1, 512));
+        let want = items
+            .len()
+            .saturating_mul(self.max_path_len().clamp(1, 512));
         if bytes.capacity() < want {
             bytes.reserve(want);
         }
@@ -981,12 +980,8 @@ impl FilePicker {
                 // The copy writes every new byte, so the buffer is not zeroed first.
                 bytes.reserve(len);
                 unsafe {
-                    item.path.copy_trimmed_ptr(
-                        arena,
-                        0,
-                        len as u32,
-                        bytes.as_mut_ptr().add(at),
-                    );
+                    item.path
+                        .copy_trimmed_ptr(arena, 0, len as u32, bytes.as_mut_ptr().add(at));
                     bytes.set_len(at + len);
                 }
             }
@@ -1233,9 +1228,8 @@ fn hash_bytes(h: &mut u64, bytes: &[u8]) {
     const PRIME: u64 = 0x100000001b3;
     let mut i = 0usize;
     while i + 8 <= bytes.len() {
-        let v = u64::from_le(unsafe {
-            core::ptr::read_unaligned(bytes.as_ptr().add(i) as *const u64)
-        });
+        let v =
+            u64::from_le(unsafe { core::ptr::read_unaligned(bytes.as_ptr().add(i) as *const u64) });
         *h ^= v as u8 as u64;
         *h = h.wrapping_mul(PRIME);
         *h ^= (v >> 8) as u8 as u64;
@@ -1463,9 +1457,11 @@ fn filter_hits(
     }
     for (n, &i) in candidates.iter().enumerate() {
         prefetch_hit_mask(presence, candidates, n);
-        let Some(mask) = presence.get(i as usize).copied().or_else(|| {
-            files.get(i as usize).map(|f| f.presence_mask())
-        }) else {
+        let Some(mask) = presence
+            .get(i as usize)
+            .copied()
+            .or_else(|| files.get(i as usize).map(|f| f.presence_mask()))
+        else {
             continue;
         };
         if folds.allows(mask) {
@@ -1575,10 +1571,9 @@ fn proved_subseq(cached: &str, new: &str) -> bool {
         && proved_subseq_query(cached)
         && proved_subseq_query(new)
         && chars_in_order(cached, new)
-        && cached.split_whitespace().all(|ct| {
-            new.split_whitespace()
-                .any(|nt| chars_in_order(ct, nt))
-        })
+        && cached
+            .split_whitespace()
+            .all(|ct| new.split_whitespace().any(|nt| chars_in_order(ct, nt)))
 }
 
 fn proved_subseq_query(q: &str) -> bool {
@@ -2098,6 +2093,7 @@ impl FilePicker {
             *guard = Some(picker);
             // dropping old picker flips its `cancelled` flag → bg threads exit cleanly
         }
+        crate::governor::register_picker_cache(&shared_picker);
 
         ScanJob::new_initial(
             shared_picker,
@@ -2259,16 +2255,18 @@ impl FilePicker {
         // Tiny queries are too small to amortize Rayon dispatch when the
         // caller asked for a small pool. Never override an explicit request
         // for 3+ threads — that collapsed 4T parallel efficiency.
-        let max_threads = if options.max_threads == 1
+        let requested_max = if options.max_threads == 1
             || (effective_query.len() <= 1 && options.max_threads <= 2)
             || (effective_query.len() <= 2 && options.max_threads == 2 && total_files < 20_000)
         {
             1
-        } else if options.max_threads == 0 {
-            // Same width as the machine profile. The count is read once per process.
-            crate::parallelism::effective_core_count()
         } else {
             options.max_threads
+        };
+        let max_threads = if requested_max == 0 {
+            crate::parallelism::effective_core_count()
+        } else {
+            requested_max
         };
 
         debug!(
@@ -2459,93 +2457,97 @@ impl FilePicker {
         let t_msa = phase.then(std::time::Instant::now);
         // Every matcher part, built once. need < 3 does not read the mask table.
         let folds = PartFolds::build(context.query, max_typos);
-        let (items, scores, total_matched) = {
-            let masks = self.sync_data.presence.as_slice();
-            // Clone the hit list, then drop the lock before the presence scan.
-            enum Held {
-                Full,
-                Indices(Arc<Vec<u32>>),
-                Filter(Arc<Vec<u32>>),
-            }
-            let held = {
-                let live = self.live.lock();
-                let can_narrow = live.active
-                    && live.max_typos == max_typos
-                    && live.constraints_fp == constraints_fp
-                    && query_key.len() > live.query.len()
-                    && query_key.starts_with(live.query.as_str())
-                    && live.generation == generation_at_start
-                    && git_epoch_ok(
-                        git_constrained,
-                        live.git_status_epoch,
-                        git_epoch_at_start,
-                    );
-                if can_narrow {
-                    let shared = Arc::clone(&live.candidates);
-                    if folds.n == 0 {
-                        Held::Indices(shared)
-                    } else {
-                        Held::Filter(shared)
-                    }
-                } else if let Some(entry) = live.history.iter().rfind(|e| {
-                    e.generation == generation_at_start
-                        && e.max_typos == max_typos
-                        && e.constraints_fp == constraints_fp
-                        && e.query.as_ref() == query_key
-                        && git_epoch_ok(
-                            git_constrained,
-                            e.git_status_epoch,
-                            git_epoch_at_start,
-                        )
-                }) {
-                    Held::Indices(Arc::clone(&entry.candidates))
-                } else if let Some(shared) = longest_prefix(
-                    &live.prefix,
-                    query_key,
-                    max_typos,
-                    generation_at_start,
-                    constraints_fp,
-                    git_constrained,
-                    git_epoch_at_start,
-                ) {
-                    if folds.n == 0 {
-                        Held::Indices(shared)
-                    } else {
-                        Held::Filter(shared)
-                    }
-                } else if let Some(shared) = longest_subseq(
-                    &live.history,
-                    &live.prefix,
-                    query_key,
-                    max_typos,
-                    generation_at_start,
-                    constraints_fp,
-                    git_constrained,
-                    git_epoch_at_start,
-                ) {
-                    Held::Filter(shared)
+        let masks = self.sync_data.presence.as_slice();
+        // Clone the hit list, then drop the lock before the presence scan.
+        enum Held {
+            Full,
+            Indices(Arc<Vec<u32>>),
+            Filter(Arc<Vec<u32>>),
+        }
+        let held = {
+            let live = self.live.lock();
+            let can_narrow = live.active
+                && live.max_typos == max_typos
+                && live.constraints_fp == constraints_fp
+                && query_key.len() > live.query.len()
+                && query_key.starts_with(live.query.as_str())
+                && live.generation == generation_at_start
+                && git_epoch_ok(git_constrained, live.git_status_epoch, git_epoch_at_start);
+            if can_narrow {
+                let shared = Arc::clone(&live.candidates);
+                if folds.n == 0 {
+                    Held::Indices(shared)
                 } else {
-                    Held::Full
+                    Held::Filter(shared)
                 }
-            };
-            let plan = match held {
-                Held::Full => NarrowPlan::Full,
-                Held::Indices(shared) => plan_indices(shared, files.len()),
-                Held::Filter(shared) => {
-                    let orig = filter_hits(&shared, masks, files, &folds);
-                    plan_owned(orig, files.len())
+            } else if let Some(entry) = live.history.iter().rfind(|e| {
+                e.generation == generation_at_start
+                    && e.max_typos == max_typos
+                    && e.constraints_fp == constraints_fp
+                    && e.query.as_ref() == query_key
+                    && git_epoch_ok(git_constrained, e.git_status_epoch, git_epoch_at_start)
+            }) {
+                Held::Indices(Arc::clone(&entry.candidates))
+            } else if let Some(shared) = longest_prefix(
+                &live.prefix,
+                query_key,
+                max_typos,
+                generation_at_start,
+                constraints_fp,
+                git_constrained,
+                git_epoch_at_start,
+            ) {
+                if folds.n == 0 {
+                    Held::Indices(shared)
+                } else {
+                    Held::Filter(shared)
                 }
-            };
-            match plan {
-                NarrowPlan::Empty => (vec![], vec![], 0),
-                NarrowPlan::Narrow { orig } => {
+            } else if let Some(shared) = longest_subseq(
+                &live.history,
+                &live.prefix,
+                query_key,
+                max_typos,
+                generation_at_start,
+                constraints_fp,
+                git_constrained,
+                git_epoch_at_start,
+            ) {
+                Held::Filter(shared)
+            } else {
+                Held::Full
+            }
+        };
+        let plan = match held {
+            Held::Full => NarrowPlan::Full,
+            Held::Indices(shared) => plan_indices(shared, files.len()),
+            Held::Filter(shared) => {
+                let orig = filter_hits(&shared, masks, files, &folds);
+                plan_owned(orig, files.len())
+            }
+        };
+        let (items, scores, total_matched) = match plan {
+            NarrowPlan::Empty => (vec![], vec![], 0),
+            NarrowPlan::Narrow { orig } => {
+                crate::governor::run_search(orig.len(), requested_max, |governed_threads| {
+                    let run_context = ScoringContext {
+                        query: context.query,
+                        max_typos: context.max_typos,
+                        max_threads: governed_threads,
+                        project_path: context.project_path,
+                        current_file: context.current_file,
+                        last_same_query_match: context.last_same_query_match.clone(),
+                        combo_boost_score_multiplier: context.combo_boost_score_multiplier,
+                        min_combo_count: context.min_combo_count,
+                        pagination: context.pagination,
+                        check_deleted: context.check_deleted,
+                    };
                     hit_buf.clear();
                     crate::score::with_hit_capture(&mut hit_buf, || {
                         crate::score::fuzzy_match_and_score_subset(
                             files,
                             self.sync_data.presence.as_slice(),
                             orig,
-                            &context,
+                            &run_context,
                             self.sync_data.base_count,
                             base_arena,
                             overflow_arena,
@@ -2555,19 +2557,35 @@ impl FilePicker {
                             generation_at_start,
                         )
                     })
-                }
-                NarrowPlan::Full => crate::score::with_hit_capture(&mut hit_buf, || {
-                    fuzzy_match_and_score_files_presence(
-                        files,
-                        self.sync_data.presence.as_slice(),
-                        &context,
-                        self.sync_data.base_count,
-                        base_arena,
-                        overflow_arena,
-                        self.max_path_len(),
-                        abort,
-                    )
-                }),
+                })
+            }
+            NarrowPlan::Full => {
+                crate::governor::run_search(total_files, requested_max, |governed_threads| {
+                    let run_context = ScoringContext {
+                        query: context.query,
+                        max_typos: context.max_typos,
+                        max_threads: governed_threads,
+                        project_path: context.project_path,
+                        current_file: context.current_file,
+                        last_same_query_match: context.last_same_query_match.clone(),
+                        combo_boost_score_multiplier: context.combo_boost_score_multiplier,
+                        min_combo_count: context.min_combo_count,
+                        pagination: context.pagination,
+                        check_deleted: context.check_deleted,
+                    };
+                    crate::score::with_hit_capture(&mut hit_buf, || {
+                        fuzzy_match_and_score_files_presence(
+                            files,
+                            self.sync_data.presence.as_slice(),
+                            &run_context,
+                            self.sync_data.base_count,
+                            base_arena,
+                            overflow_arena,
+                            self.max_path_len(),
+                            abort,
+                        )
+                    })
+                })
             }
         };
 
@@ -2575,8 +2593,8 @@ impl FilePicker {
         // are not a superset, so they must not arm the next keystroke.
         if !abort.aborted() {
             let mut live = self.live.lock();
-            let git_hits_current = !git_constrained
-                || self.current_git_status_epoch() == git_epoch_at_start;
+            let git_hits_current =
+                !git_constrained || self.current_git_status_epoch() == git_epoch_at_start;
             if self.index_generation() == generation_at_start && git_hits_current {
                 live.generation = generation_at_start;
                 live.git_status_epoch = git_epoch_at_start;
@@ -2593,9 +2611,8 @@ impl FilePicker {
                 // Backspace reuses this hit set. Stale generations never match.
                 let q = query_key;
                 let store_history = fuzzy_ran && narrow_pays(live.candidates.len(), files.len());
-                let store_prefix = fuzzy_ran
-                    && !live.candidates.is_empty()
-                    && live.candidates.len() <= 65_536;
+                let store_prefix =
+                    fuzzy_ran && !live.candidates.is_empty() && live.candidates.len() <= 65_536;
                 let query_owned = if store_history || store_prefix {
                     Some(
                         live.history
@@ -2650,12 +2667,8 @@ impl FilePicker {
         let post_us = msa_us;
         let paths = self.snapshot_paths(&items);
         let t_offsets = phase.then(std::time::Instant::now);
-        let match_byte_offsets = fuzzy_match_byte_offsets_for_page(
-            query,
-            &paths.bytes,
-            &paths.rows,
-            max_typos,
-        );
+        let match_byte_offsets =
+            fuzzy_match_byte_offsets_for_page(query, &paths.bytes, &paths.rows, max_typos);
         if phase {
             let now_us = t_total.map(|t| t.elapsed().as_micros()).unwrap_or(0);
             let offsets_us = t_offsets.map(|t| t.elapsed().as_micros()).unwrap_or(0);
@@ -2930,29 +2943,32 @@ impl FilePicker {
             .abort_signal
             .as_deref()
             .unwrap_or(&self.signals.cancelled);
+        let live_files = self.live_file_count();
 
-        let run_grep = || {
-            grep_search(
-                self.get_files(),
-                self.live_file_count(),
-                query,
-                options,
-                self.cache_budget(),
-                self.sync_data.bigram_index.as_deref(),
-                overlay_guard.as_deref(),
-                cancel,
-                &self.base_path,
-                arena,
-                overflow_arena,
-                Some(&self.sync_data.content_masks),
-            )
-        };
+        crate::governor::run_grep("grep", live_files, |_| {
+            let run_grep = || {
+                grep_search(
+                    self.get_files(),
+                    live_files,
+                    query,
+                    options,
+                    self.cache_budget(),
+                    self.sync_data.bigram_index.as_deref(),
+                    overlay_guard.as_deref(),
+                    cancel,
+                    &self.base_path,
+                    arena,
+                    overflow_arena,
+                    Some(&self.sync_data.content_masks),
+                )
+            };
 
-        if rayon::current_thread_index().is_some() {
-            run_grep()
-        } else {
-            crate::parallelism::run_on_search_pool(run_grep)
-        }
+            if rayon::current_thread_index().is_some() {
+                run_grep()
+            } else {
+                crate::parallelism::run_on_search_pool(run_grep)
+            }
+        })
     }
 
     /// Multi-pattern grep search across indexed files.
@@ -2970,21 +2986,24 @@ impl FilePicker {
             .abort_signal
             .as_deref()
             .unwrap_or(&self.signals.cancelled);
+        let live_files = self.live_file_count();
 
-        crate::parallelism::run_on_search_pool(|| {
-            multi_grep_search(
-                self.get_files(),
-                patterns,
-                constraints,
-                options,
-                self.cache_budget(),
-                self.sync_data.bigram_index.as_deref(),
-                overlay_guard.as_deref(),
-                cancel,
-                &self.base_path,
-                arena,
-                overflow_arena,
-            )
+        crate::governor::run_grep("multi_grep", live_files, |_| {
+            crate::parallelism::run_on_search_pool(|| {
+                multi_grep_search(
+                    self.get_files(),
+                    patterns,
+                    constraints,
+                    options,
+                    self.cache_budget(),
+                    self.sync_data.bigram_index.as_deref(),
+                    overlay_guard.as_deref(),
+                    cancel,
+                    &self.base_path,
+                    arena,
+                    overflow_arena,
+                )
+            })
         })
     }
 
@@ -3101,20 +3120,19 @@ impl FilePicker {
                         modified_set_changed = true;
                     }
                     // Score just stored is returned. No tracker: read the word on the file.
-                    let score = if let (Some(reader), Some(basis)) =
-                        (reader.as_ref(), basis.as_ref())
-                    {
-                        file.update_frecency_scores(
-                            reader,
-                            arena,
-                            &bp,
-                            shared_base.as_deref(),
-                            mode,
-                            basis,
-                        )
-                    } else {
-                        file.access_frecency_score() as i32
-                    };
+                    let score =
+                        if let (Some(reader), Some(basis)) = (reader.as_ref(), basis.as_ref()) {
+                            file.update_frecency_scores(
+                                reader,
+                                arena,
+                                &bp,
+                                shared_base.as_deref(),
+                                mode,
+                                basis,
+                            )
+                        } else {
+                            file.access_frecency_score() as i32
+                        };
                     let dir_idx = file.parent_dir_index as usize;
                     if let Some(dir) = self.sync_data.dirs.get(dir_idx) {
                         dir.update_frecency_if_larger(score);
@@ -3637,6 +3655,7 @@ impl Drop for FilePicker {
         // Wake the git-status consumer so it exits; never joined (it takes
         // the picker write lock, a blocking join here could deadlock).
         self.git_status_worker.signal_shutdown();
+        crate::governor::flush_calibration();
     }
 }
 
@@ -3757,16 +3776,19 @@ impl FileSync {
         }
         // Limit walk parallelism: the ignore walker spawns its own workers and
         // coexisting with the BG pool inflates scan peak RSS on flat corpora.
-        let bg_threads = BACKGROUND_THREAD_POOL.current_num_threads().min(4);
+        let bg_cap = BACKGROUND_THREAD_POOL.current_num_threads().min(4).max(1);
 
-        let (buffers, mut pairs, mut walked_dirs, ignore_rules) = crate::walk::walk_collect_files(
-            base_path,
-            is_git_repo,
-            follow_symlinks,
-            bg_threads,
-            synced_files_count,
-        )?
-        .into_parts();
+        let (buffers, mut pairs, mut walked_dirs, ignore_rules) =
+            crate::governor::run_scan("walk_filesystem", bg_cap, |bg_threads| {
+                crate::walk::walk_collect_files(
+                    base_path,
+                    is_git_repo,
+                    follow_symlinks,
+                    bg_threads,
+                    synced_files_count,
+                )
+            })?
+            .into_parts();
         let ignore_rules = ignore_rules.map(Arc::new);
 
         // group walked dirs and files with a dir part to the same order
@@ -3784,7 +3806,8 @@ impl FileSync {
                 },
                 || {
                     walked_dirs.par_sort_unstable_by(|a, b| {
-                        crate::walk::span_bytes(&buffers, *a).cmp(crate::walk::span_bytes(&buffers, *b))
+                        crate::walk::span_bytes(&buffers, *a)
+                            .cmp(crate::walk::span_bytes(&buffers, *b))
                     });
                 },
             );
@@ -4063,7 +4086,11 @@ fn populates_dirs_files_chunked_storage(
     }
 
     for dir in dir_iter {
-        push_dir_item(&mut dirs, chunk_storage, crate::walk::span_path(buffers, *dir));
+        push_dir_item(
+            &mut dirs,
+            chunk_storage,
+            crate::walk::span_path(buffers, *dir),
+        );
     }
 
     (out_files, dirs)
@@ -4422,8 +4449,12 @@ mod tests {
         }
 
         let mut builder = crate::simd_path::ChunkedPathStoreBuilder::new(pairs.len());
-        let (files, dirs) =
-            populates_dirs_files_chunked_storage(std::slice::from_ref(&bytes), pairs, &walked, &mut builder);
+        let (files, dirs) = populates_dirs_files_chunked_storage(
+            std::slice::from_ref(&bytes),
+            pairs,
+            &walked,
+            &mut builder,
+        );
         let store = builder.finish();
         let arena = store.as_arena_ptr();
 
@@ -4551,7 +4582,12 @@ mod tests {
         );
 
         drop(snapshot);
-        assert!(!picker.signals.post_scan_indexing_active.load(Ordering::Acquire));
+        assert!(
+            !picker
+                .signals
+                .post_scan_indexing_active
+                .load(Ordering::Acquire)
+        );
         assert!(picker.get_file_mut(idx).is_some());
     }
 
@@ -4599,7 +4635,10 @@ mod tests {
                 for (item, row) in out.items.iter().zip(paths.rows.iter()) {
                     let start = row.start as usize;
                     let end = start + row.len as usize;
-                    assert_eq!(&paths.bytes[start..end], item.relative_path(picker).as_bytes());
+                    assert_eq!(
+                        &paths.bytes[start..end],
+                        item.relative_path(picker).as_bytes()
+                    );
                 }
             }
             (out.total_matched, names)

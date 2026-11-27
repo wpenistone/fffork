@@ -210,8 +210,8 @@ pub(super) fn fuzzy_grep_search<'a>(
     let max_matches_per_file = options.max_matches_per_file;
 
     let page_limit = options.page_limit;
-    // Same pool sizing as plain grep: never the ambient count.
-    let threads = search_pool_threads();
+    let pool_threads = search_pool_threads();
+    let threads = crate::governor::active_grep_threads(pool_threads);
     let (base_chunk, max_chunk) =
         chunk_plan(files_to_search.len(), total_files, page_limit, threads);
     let gate_enabled = page_limit < usize::MAX;
@@ -232,9 +232,15 @@ pub(super) fn fuzzy_grep_search<'a>(
         // pay more in atomics than they save in skipped I/O.
         let use_gate = gate_enabled && page_limit != 0 && chunk.len() >= threads.saturating_mul(2);
         let gate = use_gate.then(|| PageFillGate::new(chunk.len(), running_matches, page_limit));
+        let min_len = if threads < pool_threads {
+            chunk.len().div_ceil(threads).max(1)
+        } else {
+            1
+        };
 
         let chunk_results: Vec<(usize, &'a FileItem, Vec<GrepMatch>)> = chunk
             .par_iter()
+            .with_min_len(min_len)
             .enumerate()
             .map_init(
                 || {

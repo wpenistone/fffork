@@ -1699,6 +1699,7 @@ impl ContentCacheBudget {
     pub fn is_exhausted(&self) -> bool {
         self.cached_count.load(Ordering::Relaxed) >= self.max_files
             || self.cached_bytes.load(Ordering::Relaxed) >= self.max_bytes
+            || crate::governor::memory_critical()
     }
 
     pub fn new_for_repo(file_count: usize) -> Self {
@@ -1717,6 +1718,7 @@ impl ContentCacheBudget {
         } else {
             MAX_CACHED_CONTENT_BYTES // 512 MB
         };
+        let max_bytes = crate::governor::safe_cache_cap_bytes(max_bytes);
 
         Self {
             max_files,

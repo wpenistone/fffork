@@ -863,6 +863,8 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "trg",
+ "trg-host",
  "zlob",
 ]
 
@@ -2808,6 +2810,20 @@ dependencies = [
  "tracing",
  "tracing-core",
  "tracing-log",
+]
+
+[[package]]
+name = "trg"
+version = "0.1.0"
+source = "git+https://github.com/wpenistone/trg.git?rev=aeeefe0ce431ea99cfe610eee8fbc803a7d93993#aeeefe0ce431ea99cfe610eee8fbc803a7d93993"
+
+[[package]]
+name = "trg-host"
+version = "0.1.0"
+source = "git+https://github.com/wpenistone/trg.git?rev=aeeefe0ce431ea99cfe610eee8fbc803a7d93993#aeeefe0ce431ea99cfe610eee8fbc803a7d93993"
+dependencies = [
+ "libc",
+ "trg",
 ]
 
 [[package]]
